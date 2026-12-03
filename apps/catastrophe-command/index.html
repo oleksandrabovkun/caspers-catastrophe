@@ -1081,6 +1081,13 @@
   // (empty {} if you open the file without the app). City switching still
   // works if /api/city is slow, cached wrong, or returns deploy-time Amsterdam.
   const CITY_GEO = /*CITY_GEO*/{}/*END_CITY_GEO*/;
+  // Escape text before any innerHTML interpolation. Chat + refund reasons are
+  // persisted in the shared /api/session Lakebase row — without this, one
+  // viewer can store XSS that runs for everyone else.
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+  }
   function _metersPerDeg(lat) {
     return [111320.0, 111320.0 * Math.cos(lat * Math.PI / 180)];
   }
@@ -1584,6 +1591,9 @@
   let sessionStartedAt = Date.now();
   let sessionId = `demo-${new Date().toISOString().slice(0, 10).replace(/-/g, "")}-init`;
   let notifLog = []; // notification history: { ts, orderId, type, title, body }
+  // Uncapped lifetime count for jam easing. notifLog is trimmed to 200 for the
+  // sidebar; traffic easing waits for EASE_NOTIFS (300) so it must not use length.
+  let notifTotal = 0;
   // Cancelled orders awaiting an ops reaction; if ignored past dueAt, a customer
   // complaint notification is raised for the same order.
   let pendingComplaints = [];
@@ -1676,6 +1686,7 @@
   });
   function pushNotif(entry) {
     notifLog.push(entry);
+    notifTotal++;
     if (notifLog.length > 200) notifLog.splice(0, notifLog.length - 200);
   }
   // Add a dismiss (✕) button to a card. Card only leaves the feed on click.
@@ -1894,22 +1905,11 @@
           cong = jamFactorAt(pos, jamSlow);
         }
         v.traveled += v.speed * dt * sim * cong;
-        const crossingBlocked = bridgeClosed;
-        if (v.crosses && !v.rerouted && crossingBlocked && v.traveled > v.bridgeDist - QUEUE_BUFFER) {
+        if (v.crosses && !v.rerouted && bridgeClosed && v.traveled > v.bridgeDist - QUEUE_BUFFER) {
           // route_policies closed in Lakebase (query 1): cold-chain still deliverable
           // must use the alternate crossing instead of piling up at the bridge.
           if (policyBridgeClosed && v.kind.cold && lateOf(v) < v.maxDelay) {
             externalReroute(v);
-            continue;
-          }
-          // Policy closed but the UI bridge is still up: let it cross normally.
-          if (!bridgeClosed) {
-            if (v.traveled >= v.total) { deliver(v); }
-            else {
-              pos = posAt(v);
-              if (v.marker) v.marker.setLatLng(pos);
-              if (cuteTheme) cuteMotion(v, pos, now);
-            }
             continue;
           }
           v.status = "stuck";
@@ -2163,7 +2163,7 @@
   // handled EASE_NOTIFS total notifications; only then does traffic start easing.
   function tickJams() {
     if (!jamActive) return;
-    const eased = notifLog.length >= EASE_NOTIFS;
+    const eased = notifTotal >= EASE_NOTIFS;
     if (!eased) {
       const el = simNow() - jamStart;
       const shouldExist = Math.min(JAM_MAX, Math.floor(el / JAM_SPAWN_EVERY) + 1);
@@ -2326,8 +2326,6 @@
     refreshIcon(v);
     stats.cancelled++;
     updateStats();
-    fireAction("cancel_order", v.id,
-      `Auto-cancelled: ${v.kind.label} exceeded max delay of ${v.maxDelay} min past promise`);
     if (currentModalV === v) refreshModalMeta(v);
     removeTrail(v);
     setTimeout(() => {
@@ -2362,21 +2360,18 @@
     card.querySelector(".more").addEventListener("click", () => openMore(v, "cancelled"));
     card.querySelector(".refund").addEventListener("click", () => {
       v.expReacted = true;
-      fireAction("issue_credit", v.id, "Full refund issued for cancelled order");
       dbRefund(v, "Full refund issued for cancelled order");
       addConfirmCard(v, `Refund issued · Order ${v.id}`, ["Full refund issued to the customer"]);
       fadeRemove(card);
     });
     card.querySelector(".reorder").addEventListener("click", () => {
       v.expReacted = true;
-      fireAction("acknowledge_incident", v.id, "Reorder placed for customer (same setup)");
       reorderOrder(v); // identical kitchen, address, courier and item
       addConfirmCard(v, `Reorder placed · Order ${v.id}`, [`Re-placed ${v.kind.emoji} ${v.kind.label} from ${v.kitchen} to the same address`], "reorder");
       fadeRemove(card);
     });
     card.querySelector(".contact").addEventListener("click", () => {
       v.expReacted = true;
-      fireAction("acknowledge_incident", v.id, "Contacted customer about cancellation");
       addConfirmCard(v, `Customer contacted · Order ${v.id}`, ["Reached out to the customer about the cancellation"], "contact");
       fadeRemove(card);
     });
@@ -2408,7 +2403,6 @@
     updateStats();
     pushNotif({ ts: Date.now(), orderId: v.id, type: "complaint", title: `Complaint · Order ${v.id}`, body: `${v.kind.emoji} ${v.kitchen} · customer complaint` });
     dbComplaint(v, quote);
-    fireAction("acknowledge_incident", v.id, "Customer complaint raised (cancellation unaddressed)");
   }
 
   function mountComplaintCard(v, quote) {
@@ -2434,7 +2428,6 @@
     // Each resolution fires a confirmation notification and clears this card.
     card.querySelector(".more").addEventListener("click", () => openMore(v, "complaint"));
     card.querySelector(".apology").addEventListener("click", () => {
-      fireAction("issue_credit", v.id, "Apology sent + refund issued for complaint");
       dbRefund(v, "Apology + refund issued for complaint");
       dbResolveComplaint(v, "Apology + refund sent");
       v.complaintResolved = true;
@@ -2446,13 +2439,11 @@
     });
     card.querySelector(".contact").addEventListener("click", () => {
       v.complaintResolved = true;
-      fireAction("acknowledge_incident", v.id, "Called customer about complaint");
       addConfirmCard(v, `Customer called · Order ${v.id}`, ["Called the customer about their complaint"], "contact");
       fadeRemove(card);
     });
     card.querySelector(".escalate").addEventListener("click", () => {
       v.complaintResolved = true;
-      fireAction("acknowledge_incident", v.id, "Complaint escalated to support lead");
       addConfirmCard(v, `Escalated · Order ${v.id}`, ["Complaint escalated to the support lead"], "escalate");
       fadeRemove(card);
     });
@@ -2470,14 +2461,16 @@
     const wrap = document.getElementById("cards");
     const card = document.createElement("div");
     card.className = "card confirm" + (variant ? " v-" + variant : "");
-    const rows = lines.map(l => `<div class="cline"><span class="tick">✓</span> ${l}</div>`).join("");
+    const rows = lines.map(l =>
+      `<div class="cline"><span class="tick">✓</span> ${esc(l)}</div>`).join("");
+    // Refund SQL builds reason from client-supplied kitchen; escape body too.
     const body = v
-      ? `${v.kind.emoji} ${v.kitchen}`
-      : (lines[0] || "Goodwill refund issued from the operations database");
+      ? `${esc(v.kind.emoji)} ${esc(v.kitchen)}`
+      : esc(lines[0] || "Goodwill refund issued from the operations database");
     card.innerHTML = `
       <div class="head">
         <span class="dotc ok"></span>
-        <span class="title">${title}</span>
+        <span class="title">${esc(title)}</span>
         <span class="kind ok2">✅ Done</span>
       </div>
       <div class="body">${body}</div>
@@ -2742,7 +2735,6 @@
         <button class="btn contact" id="mCall">📞 Call customer</button>
         <button class="btn escalate" id="mEscalate">⬆︎ Escalate</button>`;
       box.querySelector("#mApology").addEventListener("click", () => {
-        fireAction("issue_credit", v.id, "Apology sent + refund issued for complaint");
         dbRefund(v, "Apology + refund issued for complaint");
         dbResolveComplaint(v, "Apology + refund sent");
         v.complaintResolved = true;
@@ -2754,13 +2746,11 @@
       });
       box.querySelector("#mCall").addEventListener("click", () => {
         v.complaintResolved = true;
-        fireAction("acknowledge_incident", v.id, "Called customer about complaint");
         addConfirmCard(v, `Customer called · Order ${v.id}`, ["Called the customer about their complaint"], "contact");
         fadeRemoveById("cmp-" + v.id); closeModal();
       });
       box.querySelector("#mEscalate").addEventListener("click", () => {
         v.complaintResolved = true;
-        fireAction("acknowledge_incident", v.id, "Complaint escalated to support lead");
         addConfirmCard(v, `Escalated · Order ${v.id}`, ["Complaint escalated to the support lead"], "escalate");
         fadeRemoveById("cmp-" + v.id); closeModal();
       });
@@ -2771,21 +2761,18 @@
         <button class="btn contact" id="mContact">💬 Contact</button>`;
       box.querySelector("#mRefund").addEventListener("click", () => {
         v.expReacted = true;
-        fireAction("issue_credit", v.id, "Full refund issued for cancelled order");
         dbRefund(v, "Full refund issued for cancelled order");
         addConfirmCard(v, `Refund issued · Order ${v.id}`, ["Full refund issued to the customer"]);
         fadeRemoveById("exp-" + v.id); closeModal();
       });
       box.querySelector("#mReorder").addEventListener("click", () => {
         v.expReacted = true;
-        fireAction("acknowledge_incident", v.id, "Reorder placed for customer (same setup)");
         reorderOrder(v); // identical kitchen, address, courier and item
         addConfirmCard(v, `Reorder placed · Order ${v.id}`, [`Re-placed ${v.kind.emoji} ${v.kind.label} from ${v.kitchen} to the same address`], "reorder");
         fadeRemoveById("exp-" + v.id); closeModal();
       });
       box.querySelector("#mContact").addEventListener("click", () => {
         v.expReacted = true;
-        fireAction("acknowledge_incident", v.id, "Contacted customer about cancellation");
         addConfirmCard(v, `Customer contacted · Order ${v.id}`, ["Reached out to the customer about the cancellation"], "contact");
         fadeRemoveById("exp-" + v.id); closeModal();
       });
@@ -2816,11 +2803,15 @@
   function renderChat(v) {
     const log = document.getElementById("mChat");
     log.innerHTML = v.chat.length
-      ? v.chat.map(m => `<div class="msg ${m.who}">${m.text}</div>`).join("")
+      ? v.chat.map(m => {
+          const who = m.who === "driver" ? "driver" : "ops";
+          return `<div class="msg ${who}">${esc(m.text)}</div>`;
+        }).join("")
       : `<div class="empty">No messages yet — send the driver an instruction.</div>`;
     log.scrollTop = log.scrollHeight;
     const presets = document.getElementById("mPresets");
-    presets.innerHTML = CHAT_PRESETS.map((p, i) => `<button class="chip" data-i="${i}">${p}</button>`).join("");
+    presets.innerHTML = CHAT_PRESETS.map((p, i) =>
+      `<button class="chip" data-i="${i}">${esc(p)}</button>`).join("");
     presets.querySelectorAll(".chip").forEach(btn =>
       btn.addEventListener("click", () => sendMsg(v, CHAT_PRESETS[+btn.dataset.i])));
   }
@@ -2834,7 +2825,6 @@
       v.chat.push({ who: "driver", text: driverReply(text) });
       if (currentModalV === v) renderChat(v);
     }, 700 + Math.random() * 600);
-    fireAction("acknowledge_incident", v.id, "Ops → driver: " + text);
   }
   function driverReply(text) {
     const t = text.toLowerCase();
@@ -2863,7 +2853,6 @@
     setTimeout(() => routeLayer.removeLayer(line), 7000);
     stats.reroute++;
     dbStatus(v, "rerouted");
-    fireAction("reroute_driver", v.id, `Rerouted via ${ALT_NAME}`);
   }
 
   // ── Fire action to Databricks (non-blocking; keeps the Delta story real) ──
@@ -2879,6 +2868,46 @@
   let _statusBatch = [];
   let _statusBatchTimer = null;
   const SIM_POST_MAX = 3;
+
+  // Drop queued sim writes from a previous run. Order IDs restart at CK-001;
+  // leaving these pending lets old upserts/status events race the new session.
+  function drainSimWrites() {
+    _simPostQueue = [];
+    _statusBatch = [];
+    clearTimeout(_statusBatchTimer);
+    _statusBatchTimer = null;
+  }
+
+  // Best-effort POST that can outlive the page. trackedFetch is aborted on
+  // unload; keepalive is how status/order writes reach Lakebase on close.
+  function keepaliveSimPost(path, payload) {
+    try {
+      fetch(path, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+        credentials: "same-origin",
+        keepalive: true,
+      }).catch(() => {});
+    } catch (e) {}
+  }
+
+  // Push the debounced status batch + any queued sim POSTs before teardown.
+  // preparePageUnload used to drainSimWrites() and drop them.
+  function flushSimWritesForUnload() {
+    clearTimeout(_statusBatchTimer);
+    _statusBatchTimer = null;
+    if (_statusBatch.length) {
+      const events = _statusBatch;
+      _statusBatch = [];
+      _simPostQueue.push({ path: "/api/sim/status-batch", payload: { events } });
+    }
+    const pending = _simPostQueue.splice(0, _simPostQueue.length);
+    for (const item of pending) {
+      keepaliveSimPost(item.path, item.payload);
+    }
+  }
+
   let _refundPollIv = null;
   let _statusPollIv = null;
   let _refundPollBusy = false;
@@ -2886,9 +2915,10 @@
 
   function preparePageUnload() {
     if (_pageUnloading) return;
-    // Flush progress FIRST — setting _pageUnloading / clearing the debounce
-    // used to cancel the pending save, so Cmd+R often resumed a stale (or
-    // empty) snapshot and boot fell through to startSimulation() = full wipe.
+    // Flush Lakebase writes and the session snapshot FIRST — setting
+    // _pageUnloading / aborting trackedFetch / draining queues used to drop
+    // pending status updates and cancel the session save on Cmd+R.
+    try { flushSimWritesForUnload(); } catch (e) {}
     try { flushSessionNow(); } catch (e) {}
     _pageUnloading = true;
     _unloadCtrl.abort();
@@ -2896,11 +2926,8 @@
     _writeAborters.clear();
     for (const c of _osrmAborters) c.abort();
     _osrmAborters.clear();
-    _simPostQueue = [];
-    _statusBatch = [];
+    drainSimWrites();
     _simPostActive = 0;
-    clearTimeout(_statusBatchTimer);
-    _statusBatchTimer = null;
     if (_refundPollIv) clearInterval(_refundPollIv);
     if (_statusPollIv) clearInterval(_statusPollIv);
     clearTimeout(saveSessionTimer);
@@ -2954,12 +2981,6 @@
     }
   }
 
-  function fireAction(action_type, order_id, notes) {
-    trackedFetch("/api/actions/execute", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action_type, order_id, incident_id: "", notes: notes || "" }),
-    }, 5000).catch(() => {});
-  }
 
   // ── Persist simulation lifecycle to Lakebase (fire-and-forget) ──
   // Only discrete transitions are written (never per-second ticks), so the
@@ -2988,7 +3009,9 @@
     simPost("/api/sim/status-batch", { events });
   }
   function dbStatus(v, status) {
-    _statusBatch.push({ order_id: v.id, status, late_min: lateOf(v) });
+    _statusBatch.push({
+      order_id: v.id, session_id: sessionId, status, late_min: lateOf(v),
+    });
     if (!_statusBatchTimer) _statusBatchTimer = setTimeout(flushStatusBatch, 100);
   }
   // Count a refund once (guards against double-counting the same order across
@@ -3285,7 +3308,9 @@
     if (_pageUnloading) return;
     if (document.visibilityState === "hidden") {
       // Flush before refresh/tab-switch — fires earlier than pagehide and still
-      // allows async trackedFetch to reach Lakebase.
+      // allows async trackedFetch to reach Lakebase. Push the status debounce
+      // too so a hidden tab doesn't sit on unsent transitions.
+      try { flushStatusBatch(); } catch (e) {}
       try {
         const snap = buildSessionSnapshot();
         if (snap) {
@@ -3361,7 +3386,7 @@
     vehicles.forEach(v => { if (v.marker) vehLayer.removeLayer(v.marker); if (v.custDot) custLayer.removeLayer(v.custDot); v.status = "delivered"; });
     routeLayer.clearLayers(); trailLayer.clearLayers();
     document.getElementById("cards").innerHTML = "";
-    openCards.clear(); notifLog = []; pendingComplaints = []; closeModal(); closeKitchen();
+    openCards.clear(); notifLog = []; notifTotal = 0; pendingComplaints = []; closeModal(); closeKitchen();
     if (sidebarOpen) renderSidebar();
     if (closeCircle) { map.removeLayer(closeCircle); closeCircle = null; }
     clearJams();
@@ -3569,7 +3594,17 @@
 
   function buildSessionSnapshot() {
     const active = vehicles.filter(isActiveVehicle);
-    if (!active.length) return null;
+    // Cancelled orders waiting on the complaint timer must stay in the
+    // snapshot. Restore used to drop status==="cancelled", so pendingComplaints
+    // came back with no vehicle and the complaint never fired.
+    const pendingIds = new Set(
+      pendingComplaints.map(p => p.v && p.v.id).filter(Boolean)
+    );
+    const awaitingComplaint = vehicles.filter(v =>
+      pendingIds.has(v.id) && !isActiveVehicle(v) && !v.expReacted && !v.complained
+    );
+    const saved = active.concat(awaitingComplaint);
+    if (!saved.length) return null;
     return {
       version: SESSION_VERSION,
       city: currentCityId || "",
@@ -3591,8 +3626,11 @@
       // Keep snapshot small — Apps iframe localStorage quotas are tiny; kitchens
       // reload from cache and notif history is disposable across refresh.
       notifLog: notifLog.slice(-30),
-      pendingComplaints: pendingComplaints.map(p => ({ orderId: p.v.id, dueAt: p.dueAt })),
-      vehicles: active.map(serializeVehicle),
+      notifTotal,
+      pendingComplaints: pendingComplaints
+        .filter(p => p.v && pendingIds.has(p.v.id))
+        .map(p => ({ orderId: p.v.id, dueAt: p.dueAt })),
+      vehicles: saved.map(serializeVehicle),
       jams: snapshotJams(),
     };
   }
@@ -3686,6 +3724,9 @@
     try { localStorage.removeItem(SESSION_KEY); } catch (e) {}
     try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
     seenRefundIds = null;
+    // Replay/Start call this before newSession(). Drain first so writes still
+    // queued under the old run cannot overwrite the new run's CK-00N rows.
+    drainSimWrites();
     // Don't DELETE the server row here — a refresh race between clear and the
     // first post-Start save was leaving /api/session empty. Overwrite on the
     // next successful save instead. Replay/Start still get a new sessionId.
@@ -3767,6 +3808,9 @@
       refundTotal: 0,
     };
     notifLog = Array.isArray(state.notifLog) ? state.notifLog : [];
+    notifTotal = Number.isFinite(+state.notifTotal)
+      ? Math.max(0, +state.notifTotal)
+      : notifLog.length;
     autoCloseAt = state.autoCloseAt || 0;
     restoreClock(state);
     running = !!state.running;
@@ -3784,21 +3828,33 @@
     drawBridgeMarker();
     if (KITCHENS.length) drawKitchens();
 
-    // Paint orders immediately — no OSRM round-trips on resume.
+    // Paint orders immediately — no OSRM round-trips on resume. Keep cancelled
+    // vehicles that still have a scheduled complaint; strip their map markers.
+    const pendingOrderIds = new Set(
+      (state.pendingComplaints || []).map(p => p.orderId).filter(Boolean)
+    );
     vehicles = state.vehicles
-      .filter(s => s.status !== "delivered" && s.status !== "cancelled")
+      .filter(s =>
+        s.status !== "delivered" &&
+        (s.status !== "cancelled" || pendingOrderIds.has(s.id))
+      )
       .map(vehicleFromSnapshot);
     for (const v of vehicles) {
+      if (v.status === "cancelled") {
+        if (v.marker) { vehLayer.removeLayer(v.marker); v.marker = null; }
+        if (v.custDot) { custLayer.removeLayer(v.custDot); v.custDot = null; }
+        continue;
+      }
       if ((v.status === "stuck" || v.status === "late") && v.notified) restoreDelayCard(v);
     }
     // Snapshots omit OSRM polylines (localStorage size). Rebind street routes
     // in the background so cars don't keep crawling kitchen→bridge→customer
     // as straight lines after a refresh/redeploy.
-    rehydrateStreetRoutes(vehicles.slice());
+    rehydrateStreetRoutes(vehicles.filter(isActiveVehicle));
     const vById = new Map(vehicles.map(v => [v.id, v]));
     pendingComplaints = (state.pendingComplaints || [])
       .map(p => ({ v: vById.get(p.orderId), dueAt: p.dueAt }))
-      .filter(p => p.v && !p.v.expReacted);
+      .filter(p => p.v && !p.v.expReacted && !p.v.complained);
 
     if (bridgeClosed) {
       closeCircle = L.circle(BRIDGE, { radius: CLOSE_RADIUS, color: "#ff3b30", fillColor: "#ff3b30", fillOpacity: .12, weight: 2 }).addTo(map);
@@ -3899,7 +3955,7 @@
     vehicles.forEach(v => { if (v.marker) vehLayer.removeLayer(v.marker); if (v.custDot) custLayer.removeLayer(v.custDot); });
     routeLayer.clearLayers(); trailLayer.clearLayers(); vehLayer.clearLayers(); custLayer.clearLayers();
     document.getElementById("cards").innerHTML = "";
-    openCards.clear(); notifLog = []; pendingComplaints = []; closeModal(); closeKitchen();
+    openCards.clear(); notifLog = []; notifTotal = 0; pendingComplaints = []; closeModal(); closeKitchen();
     if (closeCircle) { map.removeLayer(closeCircle); closeCircle = null; }
     clearJams();
     vehicles = []; seq = 0; newSession(); bridgeClosed = false; queue = { a: 0, b: 0 };
@@ -4077,10 +4133,6 @@
     window.addEventListener("beforeunload", () => agentAborter.abort(), { capture: true });
     window.addEventListener("pagehide", () => agentAborter.abort(), { capture: true });
 
-    function esc(s) {
-      return String(s == null ? "" : s)
-        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-    }
     function scrollDown() { logEl.scrollTop = logEl.scrollHeight; }
 
     function addMsg(text, cls) {

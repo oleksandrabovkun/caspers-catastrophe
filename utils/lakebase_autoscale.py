@@ -165,7 +165,7 @@ def get_or_create_autoscale_synced_table(
     destination name holds a stale Delta but no synced table, the GET will
     return ``None`` and the POST will fail with ``AlreadyExists``.  Callers
     that need that defence should wrap this helper with the same drop-then-
-    create pattern used in ``stages/lakebase.ipynb``.
+    create pattern used in ``stages/catastrophe_hist_lakebase.ipynb``.
     """
     existing = get_autoscale_synced_table(w, synced_table_name)
     if existing is not None:

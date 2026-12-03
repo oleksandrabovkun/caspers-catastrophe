@@ -99,12 +99,19 @@ class UCState:
         Add a resource to state.
 
         Args:
-            resource_type: Type of resource (experiments, jobs, pipelines, apps, databaseinstances, endpoints, catalogs, databasecatalogs, warehouses, genie_spaces, vector_search_endpoints, vector_search_indexes)
+            resource_type: Type of resource (experiments, jobs, pipelines, apps, databaseinstances, endpoints, catalogs, databasecatalogs, warehouses, genie_spaces, vector_search_endpoints, vector_search_indexes, schemas)
             resource_obj: The API return object from Databricks SDK or a dict with resource metadata
             
         Returns:
             internal_id: Generated UUID for this resource
         """
+        # Dedup schema tracking: redeploy must not insert a second row for the
+        # same full_name (cleanup would still be correct, but noisy).
+        if resource_type == "schemas":
+            existing = self._find_schema_record(resource_obj)
+            if existing is not None:
+                return existing
+
         internal_id = str(uuid.uuid4())
         
         # Convert resource object to JSON string
@@ -142,6 +149,33 @@ class UCState:
         except Exception as e:
             logger.error(f"Error adding resource: {e}")
             raise
+
+    def _schema_full_name(self, resource_obj: Any) -> Optional[str]:
+        if isinstance(resource_obj, str):
+            return resource_obj
+        if isinstance(resource_obj, dict):
+            full_name = resource_obj.get("full_name")
+            if full_name:
+                return full_name
+            name = resource_obj.get("name")
+            catalog = resource_obj.get("catalog") or self.catalog
+            if name:
+                return f"{catalog}.{name}"
+        return None
+
+    def _find_schema_record(self, resource_obj: Any) -> Optional[str]:
+        full_name = self._schema_full_name(resource_obj)
+        if not full_name:
+            return None
+        try:
+            for rec in self.list("schemas"):
+                data = rec.get("resource_data")
+                existing = self._schema_full_name(data)
+                if existing == full_name:
+                    return rec["internal_id"]
+        except Exception as e:
+            logger.warning(f"Could not dedup schema {full_name}: {e}")
+        return None
     
     def list(self, resource_type: Optional[str] = None) -> List[Dict[str, Any]]:
         """
@@ -219,7 +253,9 @@ class UCState:
         """
         Remove tracked resources from Databricks and clear state.
         Does not drop Unity Catalog catalogs (this demo requires the catalog
-        to already exist; cleanup only removes demo schemas and runtime objects).
+        to already exist; cleanup only removes runtime objects). Tracked
+        schemas (resource type ``schemas``) are dropped separately by
+        destroy.ipynb — and only when deploy recorded creating them.
         Deletion order: experiments → jobs → pipelines → multi_agent_supervisors → knowledge_assistants → genie_spaces → endpoints → vector_search_indexes → vector_search_endpoints → apps → warehouses → databasecatalogs → postgres_projects → databaseinstances
         
         Args:
@@ -452,7 +488,7 @@ class UCState:
                         # Resource data: {synced_table_name: "<catalog>.<schema>.<table>",
                         #                 project_id: "...", postgres_database: "..."}
                         # Delete via the helper's DELETE; leftover UC table names
-                        # are dropped with the demo schemas in destroy.ipynb.
+                        # go away when destroy drops tracked schemas.
                         from lakebase_autoscale import delete_autoscale_synced_table  # local import; utils on sys.path
                         synced_table_name = resource_data.get('synced_table_name') or resource_data.get('name')
                         if synced_table_name:
@@ -599,7 +635,7 @@ def add(catalog: str, resource_type: str, resource_obj: Any, schema: str = "_int
 
     Args:
         catalog: The catalog name to store state in
-        resource_type: Type of resource (experiments, jobs, pipelines, apps, databaseinstances, endpoints, catalogs, databasecatalogs, warehouses, genie_spaces, vector_search_endpoints, vector_search_indexes)
+        resource_type: Type of resource (experiments, jobs, pipelines, apps, databaseinstances, endpoints, catalogs, databasecatalogs, warehouses, genie_spaces, vector_search_endpoints, vector_search_indexes, schemas)
         resource_obj: The API return object from Databricks SDK or a dict with resource metadata
         schema: Schema name (default: _internal_state)
         table: Table name (default: resources)

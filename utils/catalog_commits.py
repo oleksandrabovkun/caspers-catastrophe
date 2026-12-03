@@ -2,35 +2,32 @@
 
 See: https://docs.databricks.com/aws/en/tables/features/catalog-commits
 
-Used by stages/catalog_commits.ipynb (devconnect target only).
+Used by stages/catalog_commits.ipynb. Callers must pass the demo's own table
+names — never scan a whole schema. ``delta.feature.catalogManaged`` is a Delta
+protocol upgrade that is hard to undo and can break older readers of any
+pre-existing customer table that happens to share the schema.
+
 Catalog commits apply to managed/external Delta tables only — not views,
 materialized views, streaming tables, or DLT materialization backing tables.
-
-Important: enabling catalogManaged on DLT silver/gold materialization tables
-breaks subsequent pipeline updates with
-DELTA_PATH_BASED_ACCESS_TO_CATALOG_MANAGED_TABLE_BLOCKED (DLT still path-loads
-those tables). Never enable it on silver_*/gold_*/__materialization* names.
 """
 
-from status import ok, reuse, skip, warn
+from status import ok, reuse, warn
 
 CATALOG_COMMITS_PROPERTY = "delta.feature.catalogManaged"
 CATALOG_COMMITS_VALUE = "supported"
 
-# UC information_schema.table_type values that support ALTER TABLE … SET TBLPROPERTIES.
-_ALTERABLE_TYPES = frozenset({"MANAGED", "EXTERNAL"})
-
-# DLT outputs / internals — path-based access breaks once catalogManaged is on.
-_SKIP_NAME_PREFIXES = (
-    "__",
-    "silver_",
-    "gold_",
+# Tables this demo creates (metadata / orders). Keep in sync with
+# stages/catastrophe_command.ipynb and stages/catastrophe_history.ipynb.
+DEMO_METADATA_TABLES = (
+    "catastrophe_kitchens",
+    "kitchen_inventory",
+    "menu_availability",
+    "demo_active_city",
 )
-
-
-def _skip_name(name: str) -> bool:
-    n = (name or "").lower()
-    return any(n.startswith(p) for p in _SKIP_NAME_PREFIXES)
+DEMO_ORDERS_TABLES = (
+    "bronze_hist_orders",
+    "bronze_hist_refunds",
+)
 
 
 def _already_enabled(spark, table: str) -> bool:
@@ -58,30 +55,3 @@ def enable_catalog_commits(spark, *tables: str) -> None:
             ok(f"{table}: catalog commits enabled")
         except Exception as exc:
             warn(f"{table}: could not enable catalog commits — {exc}")
-
-
-def enable_catalog_commits_in_schema(spark, catalog: str, schema: str) -> None:
-    """Enable catalog commits on managed/external Delta tables in a UC schema.
-
-    Skips DLT silver/gold outputs and ``__materialization*`` backing tables —
-    those must stay path-accessible to Lakeflow pipelines.
-    """
-    rows = spark.sql(
-        f"""
-        SELECT table_name, table_type
-        FROM `{catalog}`.information_schema.tables
-        WHERE table_schema = '{schema}'
-        """
-    ).collect()
-    tables = []
-    for row in rows:
-        name = row.table_name
-        ttype = str(row.table_type or "").upper()
-        if _skip_name(name):
-            skip(f"{catalog}.{schema}.{name} (dlt/pipeline output)")
-            continue
-        if ttype not in _ALTERABLE_TYPES:
-            skip(f"{catalog}.{schema}.{name} ({ttype.lower()})")
-            continue
-        tables.append(f"`{catalog}`.`{schema}`.`{name}`")
-    enable_catalog_commits(spark, *tables)

@@ -1,4 +1,4 @@
-# Casper's Catastrophe Command
+# Casper's Catastrophe Command Center
 
 A Databricks **demo** you deploy in your own workspace.
 
@@ -24,6 +24,8 @@ Talk track: [`runbooks/DEMO.md`](runbooks/DEMO.md).
 
 Catalog must already exist. One dial: `--var catalog`.
 
+Use an empty catalog if possible.
+
 ```bash
 databricks bundle deploy --var catalog=<name>
 databricks bundle run caspers
@@ -38,7 +40,9 @@ databricks bundle destroy
 
 Cleanup removes demo resources. It does **not** drop the catalog.
 
-Workspace one-time: **LTAP Direct Writes**, **Reyden Lakehouse//RT**, **Lakebase Change Data Feed**, **Omnigent**, **Databricks Sandbox**. Omnigent policies live in `omnigent/catastrophe-coder/`.
+**Costs:** Everything keeps billing until you run cleanup. That's the app, the Lakebase project and its two continuously syncing tables, and agent tokens through Unity Gateway. The `{catalog}-ops` warehouse stops after 60 idle minutes. The initializer job is the biggest one-off charge, mostly from generating 2M history orders.
+
+**Prerequisites:** [docs/PREREQUISITES.md](docs/PREREQUISITES.md) — Demo 1 needs Lakebase + CDF (and synced tables); Demo 2–3 add Unity Gateway / Genie / Omnigent as advanced. Omnigent policies: `omnigent/catastrophe-coder/`.
 
 ## What's in the box
 

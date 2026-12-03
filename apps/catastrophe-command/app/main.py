@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import time
-import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -88,13 +87,6 @@ def _generate_city_kitchens(city_id: str, *, count: int = 24) -> list[dict[str, 
     return generate_city_kitchens(city_id, count=count, seed=_kitchen_seed())
 
 
-class ActionRequest(BaseModel):
-    action_type: str
-    order_id: str = ""
-    incident_id: str = ""
-    notes: str = ""
-
-
 # ── Simulation lifecycle events (written to Lakebase) ────────────────────────
 # The map/simulation runs client-side; the frontend POSTs these discrete
 # transitions (not per-second ticks) so Lakebase holds a real backend of every
@@ -118,6 +110,7 @@ class OrderEvent(BaseModel):
 
 class StatusEvent(BaseModel):
     order_id: str
+    session_id: str = ""
     status: str
     late_min: int = 0
 
@@ -195,14 +188,6 @@ def _mirror_active_city_to_uc(city_id: str) -> None:
         log.warning(f"demo_active_city UC mirror skipped: {e.detail}")
     except Exception as e:
         log.warning(f"demo_active_city UC mirror skipped: {e}")
-
-
-ACTION_LABELS: dict[str, str] = {
-    "reroute_driver": "Reroute driver",
-    "issue_credit": "Issue customer credit",
-    "cancel_order": "Cancel order",
-    "acknowledge_incident": "Acknowledge incident",
-}
 
 
 def _await_statement(statement_id: str, timeout_s: int = 40):
@@ -338,23 +323,6 @@ def kitchens_api(city: str = Query(default="")) -> list[dict[str, Any]]:
     if not rows and cid and cid in CITIES:
         return _generate_city_kitchens(cid)
     return rows
-
-
-@app.post("/api/actions/execute")
-def execute_action(body: ActionRequest) -> dict[str, Any]:
-    if body.action_type not in ACTION_LABELS:
-        raise HTTPException(status_code=400, detail=f"Unknown action_type: {body.action_type}")
-    if not body.order_id and not body.incident_id:
-        raise HTTPException(status_code=400, detail="order_id or incident_id required")
-
-    action_id = str(uuid.uuid4())
-    label = ACTION_LABELS[body.action_type]
-    target = body.order_id or body.incident_id
-    return {
-        "ok": True,
-        "action_id": action_id,
-        "message": f"{label} recorded for {target}",
-    }
 
 
 @app.post("/api/sim/order")
@@ -528,21 +496,22 @@ async def agent_chat(body: AgentChat) -> dict[str, Any]:
             status_code=503,
             detail="Agent unavailable — workspace auth could not be resolved.",
         )
-    # Warehouse actions (revenue_at_risk / compare_orders_today_vs_baseline) read Lakebase CDF
-    # via lb_orders_history and filter on demo_active_city — keep that in sync
-    # with the picker before the agent runs.
+    # Warehouse actions (revenue_at_risk / compare_orders_today_vs_baseline) read
+    # Lakebase CDF via lb_orders_history and filter on demo_active_city — keep
+    # that in sync with the picker before the agent runs. db.get_config() and
+    # the warehouse MERGE both block; run them (and the agent) off the event
+    # loop so map polls / sim writes keep moving while the warehouse wakes.
+    def _run_agent_chat() -> dict[str, Any]:
+        try:
+            cfg = _LAST_CONFIG or db.get_config()
+            if cfg and cfg.get("city"):
+                _mirror_active_city_to_uc(str(cfg["city"]))
+        except Exception as e:  # noqa: BLE001
+            log.warning(f"Pre-agent demo_active_city refresh skipped: {e}")
+        return _agent().run(message, body.history)
+
     try:
-        cfg = _LAST_CONFIG or db.get_config()
-        if cfg and cfg.get("city"):
-            _mirror_active_city_to_uc(str(cfg["city"]))
-    except Exception as e:  # noqa: BLE001
-        log.warning(f"Pre-agent demo_active_city refresh skipped: {e}")
-    try:
-        # Run off FastAPI's sync-route threadpool. The sim fires dozens of
-        # blocking POSTs during the catastrophe; a sync agent_chat would queue
-        # behind them and the Apps proxy would drop the connection → browser
-        # shows "Could not reach the agent."
-        return await asyncio.to_thread(_agent().run, message, body.history)
+        return await asyncio.to_thread(_run_agent_chat)
     except HTTPException:
         raise
     except Exception as e:

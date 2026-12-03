@@ -190,9 +190,12 @@ def _ensure_schema() -> None:
     the Lakebase project by stages/catastrophe_command.ipynb, so it owns these.
     Each statement runs independently so one failure doesn't block the rest."""
     statements = [
+        # PK is (session_id, order_id): order ids restart at CK-001 every run, so
+        # a single-column PK lets a stale write from the previous session overwrite
+        # the new run's row (and knock it out of "latest session" SQL scope).
         """CREATE TABLE IF NOT EXISTS orders (
-            order_id     TEXT PRIMARY KEY,
-            session_id   TEXT,
+            order_id     TEXT NOT NULL,
+            session_id   TEXT NOT NULL DEFAULT '',
             city         TEXT,
             kitchen      TEXT,
             vehicle      TEXT,
@@ -205,11 +208,45 @@ def _ensure_schema() -> None:
             placed_at    TIMESTAMPTZ,
             promised_at  TIMESTAMPTZ,
             created_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            updated_at   TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            PRIMARY KEY (session_id, order_id)
         )""",
         # Add session scoping + per-order expiry budget to any pre-existing table.
         "ALTER TABLE orders ADD COLUMN IF NOT EXISTS session_id TEXT",
         "ALTER TABLE orders ADD COLUMN IF NOT EXISTS max_delay_min INTEGER DEFAULT 0",
+        # Migrate legacy PK (order_id) → (session_id, order_id). Idempotent.
+        """
+        DO $migrate_orders_pk$
+        BEGIN
+          UPDATE orders SET session_id = '' WHERE session_id IS NULL;
+          BEGIN
+            ALTER TABLE orders ALTER COLUMN session_id SET DEFAULT '';
+          EXCEPTION WHEN others THEN NULL;
+          END;
+          BEGIN
+            ALTER TABLE orders ALTER COLUMN session_id SET NOT NULL;
+          EXCEPTION WHEN others THEN NULL;
+          END;
+          IF EXISTS (
+            SELECT 1
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE n.nspname = 'public' AND t.relname = 'orders'
+              AND c.contype = 'p'
+              AND (
+                SELECT array_agg(a.attname::text ORDER BY u.ord)
+                FROM unnest(c.conkey) WITH ORDINALITY AS u(attnum, ord)
+                JOIN pg_attribute a
+                  ON a.attrelid = c.conrelid AND a.attnum = u.attnum
+              ) = ARRAY['order_id']::text[]
+          ) THEN
+            ALTER TABLE orders DROP CONSTRAINT orders_pkey;
+            ALTER TABLE orders ADD PRIMARY KEY (session_id, order_id);
+          END IF;
+        END
+        $migrate_orders_pk$
+        """,
         """CREATE TABLE IF NOT EXISTS order_status_events (
             id         BIGSERIAL PRIMARY KEY,
             order_id   TEXT NOT NULL,
@@ -519,8 +556,7 @@ def upsert_order(o: dict[str, Any]) -> None:
            status, late_min, max_delay_min, placed_at, promised_at)
         VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
                 to_timestamp(%s), to_timestamp(%s))
-        ON CONFLICT (order_id) DO UPDATE SET
-          session_id    = EXCLUDED.session_id,
+        ON CONFLICT (session_id, order_id) DO UPDATE SET
           city          = EXCLUDED.city,
           kitchen       = EXCLUDED.kitchen,
           vehicle       = EXCLUDED.vehicle,
@@ -545,10 +581,6 @@ def upsert_order(o: dict[str, Any]) -> None:
     )
 
 
-def add_status(order_id: str, status: str, late_min: int = 0) -> None:
-    """Append a status transition and update the order's current status."""
-    add_status_batch([{"order_id": order_id, "status": status, "late_min": late_min}])
-
 
 def add_status_batch(events: list[dict[str, Any]]) -> None:
     """Persist status transitions in one checkout and one transaction."""
@@ -557,6 +589,7 @@ def add_status_batch(events: list[dict[str, Any]]) -> None:
     rows = [
         (
             str(event.get("order_id") or ""),
+            str(event.get("session_id") or ""),
             str(event.get("status") or ""),
             int(event.get("late_min") or 0),
         )
@@ -571,13 +604,15 @@ def add_status_batch(events: list[dict[str, Any]]) -> None:
                 cur.executemany(
                     "INSERT INTO order_status_events (order_id, status, late_min) "
                     "VALUES (%s, %s, %s)",
-                    rows,
+                    [(order_id, status, late_min)
+                     for order_id, _session_id, status, late_min in rows],
                 )
                 cur.executemany(
                     "UPDATE orders SET status = %s, late_min = %s, updated_at = NOW() "
-                    "WHERE order_id = %s "
+                    "WHERE order_id = %s AND session_id = %s "
                     "AND status NOT IN ('rerouted', 'delivered')",
-                    [(status, late_min, order_id) for order_id, status, late_min in rows],
+                    [(status, late_min, order_id, session_id)
+                     for order_id, session_id, status, late_min in rows],
                 )
             conn.commit()
     except Exception as e:
@@ -753,58 +788,6 @@ def run_script(sql: str) -> list[dict[str, Any]]:
         return last_rows
 
 
-def recent_refunds(limit: int = 500) -> list[dict[str, Any]]:
-    """Recent refunds for the frontend's Lakebase poll. A refund inserted by a
-    plain SQL statement (e.g. the historical-average goodwill refund) surfaces
-    as a 'refund sent' notification on the map."""
-    return _rows(
-        """
-        SELECT id, order_id, amount, reason, issued_at
-        FROM refunds ORDER BY id DESC LIMIT %s
-        """,
-        (limit,),
-    )
-
-
-def session_refunds(
-    session_id: str | None = None,
-    city: str | None = None,
-    limit: int = 200,
-) -> list[dict[str, Any]]:
-    """Refunds for the active sim session (+ city). Falls back to session-only."""
-    sid = (session_id or "").strip()
-    city_id = (city or "").strip().lower()
-    if not sid:
-        return []
-    if city_id:
-        rows = _rows(
-            """
-            SELECT r.id, r.order_id, r.amount, r.reason, r.issued_at,
-                   o.kitchen, o.kind
-            FROM refunds r
-            LEFT JOIN orders o
-                   ON o.order_id = r.order_id AND o.session_id = r.session_id
-            WHERE r.session_id = %s AND LOWER(COALESCE(r.city, '')) = %s
-            ORDER BY r.id DESC
-            LIMIT %s
-            """,
-            (sid, city_id, limit),
-        )
-        if rows:
-            return rows
-    return _rows(
-        """
-        SELECT r.id, r.order_id, r.amount, r.reason, r.issued_at,
-               o.kitchen, o.kind
-        FROM refunds r
-        LEFT JOIN orders o
-               ON o.order_id = r.order_id AND o.session_id = r.session_id
-        WHERE r.session_id = %s
-        ORDER BY r.id DESC
-        LIMIT %s
-        """,
-        (sid, limit),
-    )
 
 
 def session_refunds_with_summary(
@@ -866,28 +849,6 @@ def session_refunds_with_summary(
     }
     return rows[:limit], summary
 
-
-def _latest_session_id() -> str:
-    """Session of the most recently touched order in the active city — same scope as 2-lakebase-issue-fair-refund."""
-    rows = _rows(
-        """
-        WITH active AS (
-            SELECT COALESCE(
-                NULLIF(TRIM((SELECT city FROM demo_config WHERE id = 1)), ''),
-                (SELECT o.city FROM orders o ORDER BY o.updated_at DESC LIMIT 1)
-            ) AS city_id
-        )
-        SELECT o.session_id
-        FROM orders o
-        WHERE o.city = (SELECT city_id FROM active)
-        ORDER BY o.updated_at DESC
-        LIMIT 1
-        """
-    )
-    if not rows:
-        return ""
-    sid = rows[0].get("session_id")
-    return str(sid).strip() if sid is not None else ""
 
 
 def _refunds_for_session(session_id: str, city: str = "") -> list[dict[str, Any]]:
@@ -962,29 +923,6 @@ def session_refund_summary(
     }
 
 
-def get_order(order_id: str) -> dict[str, Any] | None:
-    rows = _rows(
-        """
-        SELECT order_id, city, kitchen, vehicle, kind, cold, cross_river,
-               status, late_min, placed_at, promised_at, updated_at
-        FROM orders WHERE order_id = %s
-        """,
-        (order_id,),
-    )
-    return rows[0] if rows else None
-
-
-def order_timeline(order_id: str) -> list[dict[str, Any]]:
-    return _rows(
-        """
-        SELECT status, late_min, at AS ts
-        FROM order_status_events
-        WHERE order_id = %s
-        ORDER BY at
-        """,
-        (order_id,),
-    )
-
 
 def get_route_policy(city_id: str) -> dict[str, Any]:
     rows = _rows(
@@ -1011,31 +949,3 @@ def order_statuses(limit: int = 1000) -> list[dict[str, Any]]:
     )
 
 
-def recent_orders(limit: int = 200) -> list[dict[str, Any]]:
-    return _rows(
-        """
-        SELECT order_id, city, kitchen, vehicle, kind, cold, cross_river,
-               status, late_min, placed_at, promised_at, updated_at
-        FROM orders ORDER BY updated_at DESC LIMIT %s
-        """,
-        (limit,),
-    )
-
-
-def summary() -> dict[str, Any]:
-    counts = _rows(
-        "SELECT status, COUNT(*) AS n FROM orders GROUP BY status ORDER BY n DESC"
-    )
-    totals = _rows(
-        """
-        SELECT
-          (SELECT COUNT(*) FROM orders)     AS orders,
-          (SELECT COUNT(*) FROM refunds)    AS refunds,
-          (SELECT COUNT(*) FROM complaints) AS complaints
-        """
-    )
-    return {
-        "enabled": enabled(),
-        "by_status": counts,
-        "totals": totals[0] if totals else {},
-    }

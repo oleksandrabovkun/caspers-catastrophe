@@ -1,5 +1,5 @@
 # DevConnect Act 2 — Omnigent agent for wiring new UC functions into agent.py.
-# Synced to the workspace by `bundle deploy -t devconnect`.
+# Synced to the workspace by `databricks bundle deploy --var catalog=<name>`.
 # Builtin policies only on Databricks managed Omnigent (no custom policy modules).
 name: catastrophe-coder
 description: Wire governed UC functions into the catastrophe command agent.

@@ -3,6 +3,11 @@
 Speaker notes for Casper's Catastrophe Command. SQL to paste is in this
 folder. Architecture sketch: `Architecture.png` (if present).
 
+**Before you present:** confirm workspace prerequisites in
+[`docs/PREREQUISITES.md`](../docs/PREREQUISITES.md). Demo 1 needs Lakebase +
+CDF. Demo 2 Omnigent / Sandbox is optional — you can still show the pre-wired
+agent without them.
+
 Set the city in the app config screen. Ops warehouse: `{catalog}-ops`.
 
 ## Demo 1: Survive
