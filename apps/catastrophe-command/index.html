@@ -1223,14 +1223,17 @@
 
   // ── Map ──
   // CARTO raster tiles require ?key= or they watermark "API KEY REQUIRED".
-  const CARTO_BASEMAP_KEY = "cb1_2rw4_1_3b4981706091817868a97666";
+  // The key is injected by the server from the CARTO_BASEMAP_KEY app env var
+  // (set from the bundle's .env file at deploy). It is never stored in this file.
+  const CARTO_BASEMAP_KEY = /*CARTO_KEY*/""/*END_CARTO_KEY*/;
   const CARTO_TILE_OPTS = {
     maxZoom: 20,
     subdomains: "abcd",
     attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>, &copy; <a href="https://carto.com/attributions">CARTO</a>',
   };
   function cartoTiles(style) {
-    return `https://{s}.basemaps.cartocdn.com/${style}/{z}/{x}/{y}{r}.png?key=${CARTO_BASEMAP_KEY}`;
+    const key = CARTO_BASEMAP_KEY ? `?key=${encodeURIComponent(CARTO_BASEMAP_KEY)}` : "";
+    return `https://{s}.basemaps.cartocdn.com/${style}/{z}/{x}/{y}{r}.png${key}`;
   }
   const map = L.map("map", { zoomControl: false, attributionControl: false }).setView(CENTER, 15);
   let tileLayer = L.tileLayer(cartoTiles("light_all"), CARTO_TILE_OPTS).addTo(map);

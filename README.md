@@ -26,10 +26,15 @@ Catalog must already exist. One dial: `--var catalog`.
 
 Use an empty catalog if possible.
 
+First, create a `.env` file next to `databricks.yml` with your [CARTO basemap API key](https://carto.com/basemaps/apikey). It is required for the map tiles. Copy `.env.example` and fill it in. `.env` is gitignored, and the deploy syncs it to your workspace.
+
 ```bash
+cp .env.example .env   # then set CARTO_BASEMAP_KEY=<your key>
 databricks bundle deploy --var catalog=<name>
 databricks bundle run caspers
 ```
+
+The initializer stops early with a clear error if the key is missing. See [prerequisites](docs/PREREQUISITES.md).
 
 Then open the app and start a city. Do not pass `--params CATALOG=` — the job already inherits the catalog.
 
@@ -55,3 +60,5 @@ Cleanup removes demo resources. It does **not** drop the catalog.
 | Cost / rate limits on stage | Unity Gateway `{catalog}.default.command-agent` |
 
 Want another city? Ask your coding agent. Registry is `apps/catastrophe-command/app/catastrophe_scenarios.py`.
+
+## The repo is a snapshot of the tour and isn't maintained, so parts of the platform may have moved on since November.

@@ -50,6 +50,9 @@ WAREHOUSE_ID = os.environ.get("DATABRICKS_WAREHOUSE_ID", "")
 CATASTROPHE_SEED = os.environ.get("CATASTROPHE_SEED", "2026")
 AI_GATEWAY_ENDPOINT_NAME = os.environ.get("AI_GATEWAY_ENDPOINT_NAME", "")
 OPS_WAREHOUSE_NAME = os.environ.get("OPS_WAREHOUSE_NAME", "")
+# CARTO basemap tile key (required). The initializer reads it from the bundle's
+# .env file and writes it into this app's env; it is never stored in the repo.
+CARTO_BASEMAP_KEY = os.environ.get("CARTO_BASEMAP_KEY", "").strip()
 
 # Active DevConnect tour city. CITY_CONFIG is an optional JSON override from
 # the initializer; geography otherwise comes from catastrophe_scenarios.py.
@@ -154,6 +157,9 @@ INDEX_HTML = Path(__file__).parent.parent / "index.html"
 INDEX_HTML_TEXT = INDEX_HTML.read_text(encoding="utf-8") if INDEX_HTML.exists() else ""
 _CITY_GEO_MARKER = "/*CITY_GEO*/{}/*END_CITY_GEO*/"
 _CITY_GEO_JSON = json.dumps(city_geo_payload(), ensure_ascii=False)
+_CARTO_KEY_MARKER = '/*CARTO_KEY*/""/*END_CARTO_KEY*/'
+# JSON string literal, with "<" escaped so the value can't close the <script> tag.
+_CARTO_KEY_JSON = json.dumps(CARTO_BASEMAP_KEY).replace("<", "\\u003c")
 ws = WorkspaceClient()
 
 
@@ -265,6 +271,7 @@ async def index() -> HTMLResponse:
     if not INDEX_HTML_TEXT:
         raise HTTPException(status_code=404, detail="index.html not found")
     html = INDEX_HTML_TEXT.replace(_CITY_GEO_MARKER, _CITY_GEO_JSON, 1)
+    html = html.replace(_CARTO_KEY_MARKER, _CARTO_KEY_JSON, 1)
     return HTMLResponse(
         html,
         headers={"Cache-Control": "no-store, no-cache, must-revalidate, max-age=0"},

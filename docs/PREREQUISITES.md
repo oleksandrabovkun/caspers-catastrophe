@@ -7,6 +7,11 @@ Check these before you deploy. Deploy steps are in the [README](../README.md).
 - The UC catalog already exists.
 - The Databricks CLI is authenticated to your workspace.
 - You can create jobs, SQL warehouses, Apps, and Lakebase projects.
+- A CARTO basemap API key in a `.env` file. Required: the initializer fails without it, and the map is watermarked "API KEY REQUIRED" without a valid key.
+  1. Get a key at [carto.com/basemaps/apikey](https://carto.com/basemaps/apikey) and restrict it to your app's domain. Free use has a monthly tile limit, so check CARTO's current terms.
+  2. Copy `.env.example` to `.env` next to `databricks.yml` and set `CARTO_BASEMAP_KEY=<your key>`.
+  3. `databricks bundle deploy` syncs it to your workspace folder, and the initializer passes the key to the app.
+- Optional: enable Lakehouse RT in the workspace if you want to use it. The demo works without it.
 
 ## What each demo needs
 
